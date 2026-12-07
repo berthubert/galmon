@@ -6,6 +6,7 @@
 #include "fmt/printf.h"
 #include <fstream>
 #include <map>
+#include <algorithm>
 #include <bitset>
 #include <vector>
 #include <thread>
@@ -681,7 +682,35 @@ try
   });
 
   
-  svr.Get("/global.json", [](const auto& req, auto& res) {
+  // Each satellite's broadcast system time offsets in ns, keyed like global.json. Satellites whose
+  // parameters are all zero haven't sent them yet. One value per satellite (id has sigid 0).
+  auto addOffsets = [](map<string, map<SatID, double>>& offsets, const SatID& id, const SVStat& s) {
+    if(!s.tow())
+      return;
+    if(id.gnss == 0 && (s.gpsmsg.a0 || s.gpsmsg.a1))
+      offsets["gps-utc-offset-ns"][id] = getGPSUTCOffset(s.tow(), s.wn(), s.gpsmsg).first;
+    if(id.gnss == 2 && (s.galmsg.a0 || s.galmsg.a1))
+      offsets["gst-utc-offset-ns"][id] = s.galmsg.getUTCOffset(s.tow(), s.wn()).first;
+    if(id.gnss == 2 && (s.galmsg.a0g || s.galmsg.a1g))
+      offsets["gst-gps-offset-ns"][id] = s.galmsg.getGPSOffset(s.tow(), s.wn()).first;
+    if(id.gnss == 3)
+      offsets["beidou-utc-offset-ns"][id] = s.ephBeidoumsg.getUTCOffset(s.ephBeidoumsg.sow).first;
+    if(id.gnss == 6 && (s.glonassMessage.tauc || s.glonassMessage.taugps)) {
+      offsets["glonass-utc-offset-ns"][id] = s.glonassMessage.getUTCOffset(0).first;
+      offsets["glonass-gps-offset-ns"][id] = s.glonassMessage.getGPSOffset(0).first;
+    }
+  };
+  auto medianOr = [](const map<SatID, double>& vals, double fallback) {
+    vector<double> v;
+    for(const auto& p : vals)
+      v.push_back(p.second);
+    if(v.empty())
+      return fallback;
+    sort(v.begin(), v.end());
+    return v.size() % 2 ? v[v.size()/2] : (v[v.size()/2 - 1] + v[v.size()/2]) / 2;
+  };
+
+  svr.Get("/global.json", [addOffsets, medianOr](const auto& req, auto& res) {
     addHeaders(res);
       
       nlohmann::json ret = nlohmann::json::object();
@@ -700,16 +729,10 @@ try
            {}
         }
       
-      ret["gst-utc-offset-ns"] = g_GSTUTCOffset;
-      ret["gst-gps-offset-ns"] = g_GSTGPSOffset;
-      ret["gps-utc-offset-ns"] = g_GPSUTCOffset;
-      ret["beidou-utc-offset-ns"] = g_BeiDouUTCOffset;
-      ret["glonass-utc-offset-ns"] = g_GlonassUTCOffset;
-      ret["glonass-gps-offset-ns"] = g_GlonassGPSOffset;
-
       map<int, int> siggnsscount, svgnsscount;
       map<SatID, int> svcount, sigcount;
       map<int, int> receivers;
+      map<string, map<SatID, double>> offsets;
       time_t now=time(0);
       for(const auto& sv : svstats) {
         bool fresh=false;
@@ -727,10 +750,20 @@ try
           SatID id = sv.first;
           id.sigid=0;
           svcount[id]++;
+          addOffsets(offsets, id, sv.second);
         }
       }
       for(const auto& sv : svcount)
         svgnsscount[sv.first.gnss]++;
+
+      // Median over live satellites, since each carries its own upload of these parameters.
+      // The g_ values are just the last message decoded, used until a satellite has sent one.
+      ret["gst-utc-offset-ns"] = medianOr(offsets["gst-utc-offset-ns"], g_GSTUTCOffset);
+      ret["gst-gps-offset-ns"] = medianOr(offsets["gst-gps-offset-ns"], g_GSTGPSOffset);
+      ret["gps-utc-offset-ns"] = medianOr(offsets["gps-utc-offset-ns"], g_GPSUTCOffset);
+      ret["beidou-utc-offset-ns"] = medianOr(offsets["beidou-utc-offset-ns"], g_BeiDouUTCOffset);
+      ret["glonass-utc-offset-ns"] = medianOr(offsets["glonass-utc-offset-ns"], g_GlonassUTCOffset);
+      ret["glonass-gps-offset-ns"] = medianOr(offsets["glonass-gps-offset-ns"], g_GlonassGPSOffset);
 
       ret["total-live-receivers"] = receivers.size();
       ret["total-live-svs"] = svcount.size();
